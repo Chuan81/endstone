@@ -1,0 +1,129 @@
+name: Inventory event checks
+
+on:
+  push:
+    branches: [ci/inventory-open-close-events]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inventory-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.os }} / ${{ matrix.check }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        check: [cpp, live]
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: true
+      - uses: ./.github/actions/setup-clang
+        if: runner.os == 'Linux'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x86_64
+      - uses: lukka/get-cmake@latest
+      - uses: ./.github/actions/conan-cache/restore
+        id: cache
+      - uses: ./.github/actions/setup-conan
+        with:
+          install-dependencies: 'false'
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Build Runtime and run C++ tests
+        if: matrix.check == 'cpp'
+        shell: bash
+        run: |
+          set -eo pipefail
+          conan install . --build=missing
+          cmake --preset conan-relwithdebinfo
+          cmake --build --preset conan-relwithdebinfo
+          ctest --preset conan-relwithdebinfo --output-on-failure --no-tests=error
+          git diff --exit-code -- endstone/
+      - uses: ./.github/actions/conan-cache/save
+        if: matrix.check == 'cpp' && steps.cache.outputs.cache-hit != 'true'
+
+      - name: Build Python 3.12 wheel from this commit
+        if: matrix.check == 'live'
+        run: uv build --wheel --python 3.12 --out-dir wheelhouse
+      - uses: actions/upload-artifact@v7
+        if: matrix.check == 'live'
+        with:
+          name: wheel-${{ runner.os }}-cp312
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Install the wheel and test plugin
+        if: matrix.check == 'live'
+        shell: bash
+        run: |
+          set -eo pipefail
+          uv venv --python 3.12 build/suite/venv
+          uv pip install --python build/suite/venv wheelhouse/*.whl -e tests/suite
+      - name: Run offline tests
+        if: matrix.check == 'live'
+        env:
+          PYTHONSAFEPATH: '1'
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+          python = Path("build/suite/venv") / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+          subprocess.run([python, "-m", "pytest", "tests", "--ignore=tests/suite", "--junitxml=build/suite/offline.xml"], check=True)
+      - name: Run the chest test on a local Bedrock server
+        if: matrix.check == 'live'
+        timeout-minutes: 10
+        env:
+          PYTHONSAFEPATH: '1'
+        shell: python
+        run: |
+          import os, shutil, subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("build/suite").resolve()
+          cli = root / "venv" / ("Scripts/endstone.exe" if os.name == "nt" else "bin/endstone")
+          server = root / "server"
+          server.mkdir()
+          for name in ("server.properties", "endstone.toml"):
+              shutil.copyfile(Path("tests/suite") / name, server / name)
+          with (server / "server.properties").open("a") as config:
+              config.write("\nserver-port=20133\nenable-lan-visibility=false\n")
+          report = server / "results.xml"
+          os.environ["PYTEST_ADDOPTS"] = f'-k inventory_events --junitxml="{report.as_posix()}"'
+          subprocess.run([cli, "-s", server, "-y", "--no-interactive"], check=True)
+          results = ET.parse(report)
+          cases = results.findall(".//testcase")
+          if not any(t.get("name") == "test_breaking_open_chest_closes_the_same_container" for t in cases):
+              raise SystemExit("The inventory event test did not run")
+          if any(t.find(status) is not None for t in cases for status in ("failure", "error", "skipped")):
+              raise SystemExit("A live test failed, errored or was skipped")
+          for path in (server / "logs").glob("*.log"):
+              for line in path.read_text(errors="replace").splitlines():
+                  if any(s in line for s in ("Could not pass event", "Could not execute task", "Unhandled exception", "Traceback (most recent call last)", "ENDSTONE CRASH")):
+                      raise SystemExit(line)
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-${{ runner.os }}-${{ matrix.check }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            build/RelWithDebInfo/Testing/Temporary/*.log
+            build/suite/offline.xml
+            build/suite/server/results.xml
+            build/suite/server/logs/*.log
