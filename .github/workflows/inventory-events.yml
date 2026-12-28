@@ -14,14 +14,13 @@ concurrency:
 
 jobs:
   check:
-    name: ${{ matrix.os }} / ${{ matrix.check }}
+    name: ${{ matrix.os }} / Runtime, wheel and live tests
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, ubuntu-22.04]
-        check: [cpp, live]
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
@@ -43,40 +42,51 @@ jobs:
         with:
           install-dependencies: 'false'
       - uses: astral-sh/setup-uv@v7
+      - uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Build Runtime and run C++ tests
-        if: matrix.check == 'cpp'
-        shell: bash
+      - name: Build Runtime, C++ tests and Python 3.12 wheel together
+        shell: python
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
         run: |
-          set -eo pipefail
-          conan install . --build=missing
-          cmake --preset conan-relwithdebinfo
-          cmake --build --preset conan-relwithdebinfo
-          ctest --preset conan-relwithdebinfo --output-on-failure --no-tests=error
-          git diff --exit-code -- endstone/
+          import subprocess
+          from pathlib import Path
+          # Enable Endstone's tests in the wheel build without enabling dependency tests.
+          project = Path("pyproject.toml")
+          original = project.read_bytes()
+          flag = b'"-c=tools.build:skip_test=True"'
+          if original.count(flag) != 1:
+              raise SystemExit("Review Conan test settings in pyproject.toml")
+          try:
+              project.write_bytes(original.replace(flag, flag + b', "-c=&:tools.build:skip_test=False"'))
+              subprocess.run(["uv", "build", "--wheel", "--python", "3.12", "--out-dir", "wheelhouse"], check=True)
+          finally:
+              project.write_bytes(original)
+      - name: Show compiler cache statistics
+        if: always()
+        run: sccache --show-stats
       - uses: ./.github/actions/conan-cache/save
-        if: matrix.check == 'cpp' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
 
-      - name: Build Python 3.12 wheel from this commit
-        if: matrix.check == 'live'
-        run: uv build --wheel --python 3.12 --out-dir wheelhouse
       - uses: actions/upload-artifact@v7
-        if: matrix.check == 'live'
         with:
           name: wheel-${{ runner.os }}-cp312
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 7
 
+      - name: Run C++ tests against the wheel build
+        run: ctest --test-dir build/conan_out/build/Release --output-on-failure --no-tests=error
+      - name: Check generated stubs
+        run: git diff --exit-code -- endstone/
       - name: Install the wheel and test plugin
-        if: matrix.check == 'live'
         shell: bash
         run: |
           set -eo pipefail
           uv venv --python 3.12 build/suite/venv
           uv pip install --python build/suite/venv wheelhouse/*.whl -e tests/suite
       - name: Run offline tests
-        if: matrix.check == 'live'
         env:
           PYTHONSAFEPATH: '1'
         shell: python
@@ -86,7 +96,6 @@ jobs:
           python = Path("build/suite/venv") / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
           subprocess.run([python, "-m", "pytest", "tests", "--ignore=tests/suite", "--junitxml=build/suite/offline.xml"], check=True)
       - name: Run the chest test on a local Bedrock server
-        if: matrix.check == 'live'
         timeout-minutes: 10
         env:
           PYTHONSAFEPATH: '1'
@@ -119,11 +128,11 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: reports-${{ runner.os }}-${{ matrix.check }}
+          name: reports-${{ runner.os }}
           retention-days: 7
           if-no-files-found: ignore
           path: |
-            build/RelWithDebInfo/Testing/Temporary/*.log
+            build/conan_out/build/Release/Testing/Temporary/*.log
             build/suite/offline.xml
             build/suite/server/results.xml
             build/suite/server/logs/*.log
