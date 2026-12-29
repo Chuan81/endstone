@@ -1,0 +1,95 @@
+name: Compiler cache benchmark (Endstone 645)
+
+on:
+  push:
+    branches: [ci/sccache-benchmark-645]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  seed:
+    name: Seed Conan / ${{ matrix.os }}
+    if: github.repository == 'Chuan81/endstone'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: 765fd9ef4a8681b891c005dc7693d2e3d9149dfd
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-clang
+        if: runner.os == 'Linux'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x86_64
+      - uses: lukka/get-cmake@latest
+      - uses: ./.github/actions/setup-conan
+        with:
+          install-dependencies: 'false'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Populate dependencies once
+        shell: bash
+        run: |
+          conan install . --build=missing
+          conan install . --build=missing -s '&:build_type=Release' -of build/wheel-deps
+      - uses: actions/cache/save@v6
+        with:
+          path: .conan2/p
+          key: bench-conan-${{ github.run_id }}-${{ matrix.os }}
+
+  cold:
+    needs: seed
+    uses: ./.github/workflows/measure-645.yml
+    with:
+      phase: cold
+  repeat:
+    needs: cold
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [unchanged, edit]
+    uses: ./.github/workflows/measure-645.yml
+    with:
+      phase: ${{ matrix.phase }}
+
+  report:
+    if: always()
+    needs: [seed, cold, repeat]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo, run_id: context.runId, per_page: 100, filter: 'latest'
+            })
+            const seconds = x => x?.completed_at ? (Date.parse(x.completed_at)-Date.parse(x.started_at))/1000 : '-'
+            const rows = []
+            for (const j of jobs) {
+              const id = j.name.match(/(cold|unchanged|edit) (ubuntu-22.04|windows-2022) ([ABCD])$/)
+              if (!id) continue
+              const step = name => seconds(j.steps.find(s => s.name === name && s.conclusion === 'success'))
+              const test = j.steps.find(s => s.name === 'CTest' && s.conclusion === 'success')
+              const throughTest = test ? (Date.parse(test.completed_at)-Date.parse(j.started_at))/1000 : '-'
+              rows.push([...id.slice(1), j.conclusion, seconds(j), throughTest, step('Restore Conan'), step('Upstream CMake'),
+                         step('Standalone wheel'), step('Combined build'), step('CTest')].map(String))
+            }
+            const header = ['Input','Runner','Case','Result','Job s','Start to CTest s','Conan restore s','CMake s','Wheel s','Combined s','CTest s']
+            await core.summary.addHeading('Endstone compiler cache benchmark')
+              .addRaw('A/B: upstream CMake plus standalone wheel. C/D: combined Release build. B/D: sccache. Job time includes setup, cache I/O and cleanup, excludes queue and dependency seeding. See job summaries for compiler statistics.').addEOL()
+              .addEOL().addRaw('Compare A vs B through CTest for upstream CI. Compare full job times for both deliverables. Combined builds also switch tests from RelWithDebInfo to Release. One sample per cell, no coverage or live server.').addEOL()
+              .addTable([header.map(data => ({data,header:true})), ...rows.sort()]).write()
+            if (rows.length !== 24 || rows.some(r => r[3] !== 'success')) core.setFailed('Incomplete benchmark')

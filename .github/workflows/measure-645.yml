@@ -1,0 +1,147 @@
+name: Measure one compiler cache scenario
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ inputs.phase }} ${{ matrix.os }} ${{ matrix.variant }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+        variant: [A, B, C, D]
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      COMBINED: ${{ matrix.variant == 'C' || matrix.variant == 'D' }}
+      CACHED: ${{ matrix.variant == 'B' || matrix.variant == 'D' }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: 765fd9ef4a8681b891c005dc7693d2e3d9149dfd
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-clang
+        if: runner.os == 'Linux'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x86_64
+      - uses: lukka/get-cmake@latest
+      - uses: ./.github/actions/setup-conan
+        with:
+          install-dependencies: 'false'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Restore Conan
+        uses: actions/cache/restore@v6
+        with:
+          key: bench-conan-${{ github.run_id }}-${{ matrix.os }}
+          path: .conan2/p
+          fail-on-cache-miss: true
+      - name: Record toolchain and input
+        shell: bash
+        run: |
+          set -eo pipefail
+          git rev-parse HEAD
+          python --version
+          conan --version
+          cmake --version
+          uv --version
+          if [[ "$RUNNER_OS" = Windows ]]; then clang-cl --version; else clang++ --version; fi
+      - name: Change one compiled diagnostic string
+        if: inputs.phase == 'edit'
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          path = Path("src/endstone/core/inventory/inventory.cpp")
+          source = path.read_bytes()
+          token = b"Invalid inventory size ({}); expected {} or less"
+          assert source.count(token) == 1
+          path.write_bytes(source.replace(token, b"Invalid inventory size ({}); maximum is {}"))
+          assert subprocess.check_output(["git", "diff", "--name-only"], text=True).strip() == path.as_posix()
+          subprocess.run(["git", "diff"], check=True)
+      - name: Install compiler cache
+        if: env.CACHED == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Configure isolated compiler cache
+        if: env.CACHED == 'true'
+        shell: bash
+        run: |
+          echo 'CMAKE_CXX_COMPILER_LAUNCHER=sccache' >> "$GITHUB_ENV"
+          echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
+          echo 'SCCACHE_GHA_VERSION=bench-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.variant }}' >> "$GITHUB_ENV"
+          sccache --version
+      - name: Configure upstream dependencies
+        if: env.COMBINED == 'false'
+        run: conan install . --build=missing
+      - name: Upstream CMake
+        if: env.COMBINED == 'false'
+        shell: bash
+        run: |
+          set -eo pipefail
+          cmake --preset conan-relwithdebinfo
+          cmake --build --preset conan-relwithdebinfo
+          git diff --exit-code -- endstone/
+      - name: Combined build
+        if: env.COMBINED == 'true'
+        shell: python
+        run: |
+          import subprocess
+          from pathlib import Path
+          project = Path("pyproject.toml")
+          original = project.read_bytes()
+          flag = b'"-c=tools.build:skip_test=True"'
+          assert original.count(flag) == 1
+          try:
+              project.write_bytes(original.replace(flag, flag + b', "-c=&:tools.build:skip_test=False"'))
+              subprocess.run(["uv", "build", "--wheel", "--python", "3.12", "--out-dir", "wheelhouse"], check=True)
+          finally:
+              project.write_bytes(original)
+      - name: CTest
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [[ "$COMBINED" == true ]]; then
+            ctest --test-dir build/conan_out/build/Release --output-on-failure --no-tests=error
+          else
+            ctest --preset conan-relwithdebinfo --output-on-failure --no-tests=error
+          fi
+      - name: Upstream cache statistics
+        if: matrix.variant == 'B'
+        run: sccache --show-stats
+      - name: Standalone wheel
+        if: env.COMBINED == 'false'
+        run: uv build --wheel --python 3.12 --out-dir wheelhouse
+      - name: Verify deliverables
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess, zipfile
+          wheel, = Path('wheelhouse').glob('*-cp312-*.whl')
+          with zipfile.ZipFile(wheel) as archive:
+              names = archive.namelist()
+              assert any(n.endswith(('endstone_runtime.dll', 'libendstone_runtime.so')) for n in names)
+              assert any(n.startswith('endstone/_python') and n.endswith(('.so', '.pyd')) for n in names)
+          subprocess.run(['git', 'diff', '--exit-code', '--', 'endstone/', 'pyproject.toml'], check=True)
+      - name: Compiler statistics including cache I/O
+        if: always() && env.CACHED == 'true'
+        shell: bash
+        run: |
+          set -eo pipefail
+          echo '### ${{ inputs.phase }} ${{ matrix.os }} ${{ matrix.variant }}' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
